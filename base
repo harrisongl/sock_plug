@@ -1,0 +1,246 @@
+/*
+  ESP32 base firmware
+  - NOTE: replace verifyHubPacket() with real verification (HMAC/TLS)
+*/
+
+#include <WiFi.h>
+#include <WiFiUdp.h>
+
+// configuration
+const char* ssid     = "YourNetwork";
+const char* password = "YourPassword";
+
+// Hub UDP port and hub IP — 
+const unsigned int HUB_PORT = 4210;
+const char* HUB_IP = ""; // maybe optional (empty = accept from any IP)
+
+// base identity
+#define BASE_ID 1
+
+// serial1 pins (change to proper wiring
+const int SERIAL1_RX_PIN = 16;
+const int SERIAL1_TX_PIN = 17;
+const unsigned long SERIAL_BAUD = 115200;
+
+// Harrison FR timing requirements
+const unsigned long HUB_HEARTBEAT_TIMEOUT_MS = 6000UL; // fr3: 6 seconds
+const unsigned long NODE_ACK_TIMEOUT_MS = 500UL; // fr10: 500 ms for nodes to actuate
+const unsigned long FORWARD_HEARTBEAT_INTERVAL_MS = 1000UL; // forward heartbeat to nodes at 1s
+
+// globals
+WiFiUDP udp;
+IPAddress hubAddr;
+unsigned long lastHubHeartbeatMs = 0;
+unsigned long lastForwardHeartbeatMs = 0;
+bool safeMode = false;
+
+char udpBuf[512];
+char serialBuf[256];
+
+// helpers for hardware
+void setupSerial1() {
+  Serial1.begin(SERIAL_BAUD, SERIAL_8N1, SERIAL1_RX_PIN, SERIAL1_TX_PIN);
+  delay(50);
+}
+
+// send UDP message to the hub that last sent a packet
+void sendUdpToHub(const char* msg, IPAddress targetIp, unsigned int targetPort) {
+  udp.beginPacket(targetIp, targetPort);
+  udp.write((const uint8_t*)msg, strlen(msg));
+  udp.endPacket();
+}
+
+// safe message parsing
+void sendToNodes(const char* msg) {
+  Serial1.print(msg);
+  Serial1.print('\n');
+}
+
+// verification
+// replace this with proper verification (HMAC-SHA256, TLS, signed token, etc.)
+bool verifyHubPacket(const char* pkt, int len, IPAddress srcIp) {
+  (void)len;
+  (void)srcIp;
+  return true;
+}
+
+// process hub packet
+void processHubPacket(const char* msg, IPAddress srcIp, unsigned int srcPort) {
+  if (strcmp(msg, "HEARTBEAT") == 0) {
+    // FR3 REQUIRED: update lastHubHeartbeat and forward to nodes
+    lastHubHeartbeatMs = millis(); // fr3
+    sendToNodes("HEARTBEAT"); // fr3
+    lastForwardHeartbeatMs = millis();
+    if (safeMode) {
+      safeMode = false;
+      Serial.println("Hub connection restored — exiting safe mode");
+    }
+    return;
+  }
+
+  if (strncmp(msg, "CMD:", 4) == 0) { // verify packet
+    if (!verifyHubPacket(msg, strlen(msg), srcIp)) {
+      Serial.println("Hub command failed");
+      return;
+    }
+
+    char tmp[256]; // parse CMD:BASE_ID:NODE_ID:ACTION 
+    strncpy(tmp, msg, sizeof(tmp)-1);
+    tmp[sizeof(tmp)-1] = '\0';
+    strtok(tmp, ":"); // skip "CMD"
+    char* pBase = strtok(NULL, ":");
+    char* pNode = strtok(NULL, ":");
+    char* pAction = strtok(NULL, ":");
+
+    if (!pBase || !pNode || !pAction) {
+      Serial.println("Malformed CMD from hub");
+      return;
+    }
+
+    int baseId = atoi(pBase);
+    int nodeId = atoi(pNode);
+    const char* action = pAction; // on, off, etc
+
+    if (baseId == BASE_ID) { // fr10
+          if (safeMode) { // if in safe mode need resume command
+        if (strcmp(action, "RESUME") != 0) {
+          Serial.println("In safe mode — ignoring non-resume command");
+          char notify[128];
+          snprintf(notify, sizeof(notify), "BASE:%d:IGNORED:%d:%s", BASE_ID, nodeId, action);
+          sendUdpToHub(notify, srcIp, srcPort);
+          return;
+        }
+      }
+
+      char forward[64]; // format message to node: CMD:NODE_ID>:<ACTION>
+      snprintf(forward, sizeof(forward), "CMD:%d:%s", nodeId, action);
+      sendToNodes(forward); // fr10
+      Serial.printf("Forwarded to node %d: %s\n", nodeId, forward);
+
+      unsigned long startWait = millis(); // wait for NODE_ACK_TIMEOUT_MS for an ACK
+      bool gotAck = false;
+      while (millis() - startWait < NODE_ACK_TIMEOUT_MS) {
+        if (Serial1.available()) {
+          size_t r = Serial1.readBytesUntil('\n', serialBuf, sizeof(serialBuf)-1);
+          if (r > 0) {
+            serialBuf[r] = '\0';
+            // expect format ACK:<NODE_ID>:<ACTION>
+            if (strncmp(serialBuf, "ACK:", 4) == 0) {
+              // parse ack
+              char ackTmp[128];
+              strncpy(ackTmp, serialBuf, sizeof(ackTmp)-1);
+              ackTmp[sizeof(ackTmp)-1] = '\0';
+              strtok(ackTmp, ":"); // skip ACK
+              char* ackNode = strtok(NULL, ":");
+              char* ackAction = strtok(NULL, ":");
+              if (ackNode && ackAction) {
+                int ackNodeId = atoi(ackNode);
+                if (ackNodeId == nodeId && strcmp(ackAction, action) == 0) {
+                  gotAck = true;
+                  // forward ack to Hub
+                  char confirm[128];
+                  snprintf(confirm, sizeof(confirm), "CONFIRM:%d:%d:%s", BASE_ID, nodeId, action);
+                  sendUdpToHub(confirm, srcIp, srcPort);
+                  Serial.printf("Node %d ACKed %s — forwarded to Hub\n", nodeId, action);
+                  break;
+                }
+              }
+            } else {
+              // other node telemetry — forward to Hub if desired
+              sendUdpToHub(serialBuf, srcIp, srcPort);
+            }
+          }
+        }
+        delay(1); // small yield
+      }
+
+      if (!gotAck) {
+        // node did not ack within NODE_ACK_TIMEOUT_MS fr10 failed
+        Serial.printf("No ACK from node %d within %lu ms\n", nodeId, NODE_ACK_TIMEOUT_MS);
+        char notify[128];
+        snprintf(notify, sizeof(notify), "NACK:%d:%d:%s", BASE_ID, nodeId, action);
+        sendUdpToHub(notify, srcIp, srcPort);
+      }
+    } // end if baseId == BASE_ID
+  } // end if CMD:
+}
+
+// safe mode for fr3
+void enterSafeMode() {
+  if (!safeMode) {
+    safeMode = true;
+    Serial.println("ENTERING SAFE MODE: Hub connection lost.");
+    sendToNodes("CMD:ALL:OFF"); // fr3
+  }
+}
+
+// setup
+void setup() {
+  Serial.begin(115200);
+  delay(50);
+  Serial.println("Base starting...");
+
+  // initialize Serial1 for USB-C / pogo pins
+  setupSerial1();
+
+  // WiFi connect
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to WiFi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(250);
+    Serial.print(".");
+  }
+  Serial.println("\nWiFi connected");
+  Serial.printf("IP: %s\n", WiFi.localIP().toString().c_str());
+
+  // UDP
+  udp.begin(HUB_PORT);
+
+  // initialize timers so nodes aren't immediately considered timed out
+  lastHubHeartbeatMs = millis();
+  lastForwardHeartbeatMs = 0;
+}
+
+// main
+void loop() {
+  unsigned long now = millis();
+
+  int packetSize = udp.parsePacket(); // read UDP from Hub
+  if (packetSize > 0) {
+    int len = udp.read(udpBuf, sizeof(udpBuf)-1);
+    if (len > 0) {
+      udpBuf[len] = '\0';
+      // capture sender endpoint
+      IPAddress fromIp = udp.remoteIP();
+      unsigned int fromPort = udp.remotePort();
+      Serial.printf("Hub->Base UDP: %s\n", udpBuf);
+
+      processHubPacket(udpBuf, fromIp, fromPort);
+    }
+  }
+
+  if (!safeMode && (now - lastHubHeartbeatMs <= HUB_HEARTBEAT_TIMEOUT_MS)) { // forwards heartbeat to nodes
+    if (now - lastForwardHeartbeatMs >= FORWARD_HEARTBEAT_INTERVAL_MS) {
+      sendToNodes("HEARTBEAT");                    // <<-- FR3 REQUIRED LINE
+      lastForwardHeartbeatMs = now;
+    }
+  }
+
+  if (now - lastHubHeartbeatMs > HUB_HEARTBEAT_TIMEOUT_MS) { // detect heartbeat timeout
+    enterSafeMode(); // will send CMD:ALL:OFF
+  }
+
+  while (Serial1.available()) { // forward telemetry to hub if available 
+    size_t r = Serial1.readBytesUntil('\n', serialBuf, sizeof(serialBuf)-1);
+    if (r > 0) {
+      serialBuf[r] = '\0';
+      // forward raw telemetry to hub (use hubAddr if known)
+      // if HUB_IP empty, we don't have hubAddr; here send to broadcast is not ideal.
+      // for now, forward to any known hub IP if desired (omitted).
+      Serial.printf("Node->Base serial: %s\n", serialBuf);
+    }
+  }
+
+  delay(1);
+}
